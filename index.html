@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Respira - Breathing Rate Monitor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0f172a;
+            color: #f8fafc;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .pulse-animation {
+            transition: transform 0.1s ease-out, background-color 0.2s ease-out;
+        }
+        .lung-active {
+            transform: scale(1.15);
+            background-color: #3b82f6; /* blue-500 */
+            box-shadow: 0 0 30px rgba(59, 130, 246, 0.6);
+        }
+    </style>
+</head>
+<body class="flex flex-col min-h-screen">
+
+    <!-- Header -->
+    <header class="p-5 text-center border-b border-slate-800">
+        <h1 class="text-2xl font-bold tracking-tight text-blue-400">Respira</h1>
+        <p class="text-xs text-slate-400 mt-1">Breathing Rate Monitor</p>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-grow flex flex-col items-center justify-center p-6 w-full max-w-md mx-auto">
+        
+        <!-- Mode Selector -->
+        <div class="flex bg-slate-800 rounded-full p-1 mb-8 w-full shadow-inner">
+            <button id="btn-mode-chest" class="flex-1 py-2 rounded-full text-sm font-semibold bg-blue-600 text-white shadow transition-colors" onclick="setMode('chest')">
+                📳 Chest Mode
+            </button>
+            <button id="btn-mode-audio" class="flex-1 py-2 rounded-full text-sm font-semibold text-slate-400 hover:text-white transition-colors" onclick="setMode('audio')">
+                🎤 Audio Mode
+            </button>
+        </div>
+
+        <!-- Instructions -->
+        <div id="instructions" class="text-center mb-8 h-16 flex items-center justify-center text-sm text-slate-300 px-4">
+            Place phone flat on chest. Remain still and breathe normally.
+        </div>
+
+        <!-- Visualizer & BPM Display -->
+        <div class="relative flex flex-col items-center justify-center w-64 h-64 bg-slate-800 rounded-full mb-8 shadow-2xl border-4 border-slate-700 pulse-animation" id="visualizer">
+            <div class="text-6xl font-extrabold text-white" id="bpm-display">--</div>
+            <div class="text-sm font-semibold text-slate-400 mt-2 uppercase tracking-widest">BPM</div>
+            
+            <div class="absolute bottom-4 text-xs font-mono text-slate-500" id="timer-display">00:00</div>
+        </div>
+
+        <!-- Sensitivity Slider (Visible only in Audio Mode or Debug) -->
+        <div id="sensitivity-container" class="w-full mb-8 hidden">
+            <div class="flex justify-between text-xs text-slate-400 mb-2">
+                <span>Sensitivity</span>
+                <span id="sensitivity-val">50%</span>
+            </div>
+            <input type="range" id="sensitivity" min="1" max="100" value="50" class="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer">
+        </div>
+
+        <!-- Controls -->
+        <button id="btn-start" class="w-full py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold rounded-2xl shadow-[0_0_15px_rgba(16,185,129,0.4)] transition-all text-xl mb-4" onclick="toggleTracking()">
+            Start Monitoring
+        </button>
+        
+        <button id="btn-reset" class="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-2xl transition-all hidden" onclick="resetData()">
+            Reset Data
+        </button>
+
+    </main>
+
+    <!-- App Logic -->
+    <script>
+        // --- State Variables ---
+        let isRunning = false;
+        let mode = 'chest'; // 'chest' or 'audio'
+        let breathTimestamps = [];
+        let startTime = 0;
+        let timerInterval = null;
+        let sensitivity = 0.5;
+
+        // Debounce: minimum time between breaths (ms). 1200ms = max 50 BPM limit.
+        const BREATH_COOLDOWN = 1200; 
+        let lastBreathTime = 0;
+
+        // --- Audio Mode Variables ---
+        let audioContext, microphone, analyser, dataArray;
+        let audioAnimationId;
+
+        // --- Chest Mode Variables ---
+        // We use an Exponential Moving Average (EMA) to smooth the Z-axis data
+        let emaZ = 0;
+        const alpha = 0.1; // Smoothing factor
+        let isInhaling = false;
+        let baselineZ = 0;
+        let calibrationFrames = 0;
+
+        // --- DOM Elements ---
+        const uiBpm = document.getElementById('bpm-display');
+        const uiTimer = document.getElementById('timer-display');
+        const uiBtnStart = document.getElementById('btn-start');
+        const uiBtnReset = document.getElementById('btn-reset');
+        const uiVisualizer = document.getElementById('visualizer');
+        const uiInstructions = document.getElementById('instructions');
+        const uiSensitivityContainer = document.getElementById('sensitivity-container');
+        const uiSensitivity = document.getElementById('sensitivity');
+        const uiSensitivityVal = document.getElementById('sensitivity-val');
+        const btnModeChest = document.getElementById('btn-mode-chest');
+        const btnModeAudio = document.getElementById('btn-mode-audio');
+
+        // --- Initialization ---
+        uiSensitivity.addEventListener('input', (e) => {
+            sensitivity = e.target.value / 100;
+            uiSensitivityVal.innerText = `${e.target.value}%`;
+        });
+
+        function setMode(newMode) {
+            if (isRunning) return; // Prevent changing mode while running
+            
+            mode = newMode;
+            if (mode === 'chest') {
+                btnModeChest.className = "flex-1 py-2 rounded-full text-sm font-semibold bg-blue-600 text-white shadow transition-colors";
+                btnModeAudio.className = "flex-1 py-2 rounded-full text-sm font-semibold text-slate-400 hover:text-white transition-colors";
+                uiInstructions.innerText = "Place phone flat on chest. Remain still and breathe normally.";
+                uiSensitivityContainer.classList.add('hidden');
+            } else {
+                btnModeAudio.className = "flex-1 py-2 rounded-full text-sm font-semibold bg-blue-600 text-white shadow transition-colors";
+                btnModeChest.className = "flex-1 py-2 rounded-full text-sm font-semibold text-slate-400 hover:text-white transition-colors";
+                uiInstructions.innerText = "Place phone microphone near mouth/nose. Quiet room required.";
+                uiSensitivityContainer.classList.remove('hidden');
+            }
+        }
+
+        async function toggleTracking() {
+            if (isRunning) {
+                stopTracking();
+            } else {
+                await startTracking();
+            }
+        }
+
+        async function startTracking() {
+            resetData();
+            
+            if (mode === 'audio') {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                    setupAudioNodes(stream);
+                } catch (err) {
+                    alert("Microphone access denied or not available. Please check permissions.");
+                    return;
+                }
+            } else if (mode === 'chest') {
+                // iOS 13+ requires explicit permission for DeviceMotion
+                if (typeof DeviceMotionEvent.requestPermission === 'function') {
+                    try {
+                        const permissionState = await DeviceMotionEvent.requestPermission();
+                        if (permissionState !== 'granted') {
+                            alert("Motion sensor access denied. Cannot use Chest Mode.");
+                            return;
+                        }
+                    } catch (error) {
+                        console.error(error);
+                    }
+                }
+                window.addEventListener('devicemotion', handleMotion);
+                calibrationFrames = 0;
+                emaZ = 0;
+                baselineZ = 0;
+            }
+
+            isRunning = true;
+            startTime = Date.now();
+            uiBtnStart.innerText = "Stop Monitoring";
+            uiBtnStart.className = "w-full py-4 bg-rose-500 hover:bg-rose-400 text-white font-bold rounded-2xl shadow-[0_0_15px_rgba(244,63,94,0.4)] transition-all text-xl mb-4";
+            uiBtnReset.classList.remove('hidden');
+            
+            // Start Timer
+            timerInterval = setInterval(updateTimer, 1000);
+        }
+
+        function stopTracking() {
+            isRunning = false;
+            uiBtnStart.innerText = "Start Monitoring";
+            uiBtnStart.className = "w-full py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold rounded-2xl shadow-[0_0_15px_rgba(16,185,129,0.4)] transition-all text-xl mb-4";
+            clearInterval(timerInterval);
+
+            if (mode === 'audio') {
+                if (audioContext) {
+                    audioContext.close();
+                    audioContext = null;
+                }
+                cancelAnimationFrame(audioAnimationId);
+            } else if (mode === 'chest') {
+                window.removeEventListener('devicemotion', handleMotion);
+            }
+        }
+
+        function resetData() {
+            breathTimestamps = [];
+            uiBpm.innerText = "--";
+            uiTimer.innerText = "00:00";
+            if (isRunning) {
+                startTime = Date.now();
+            }
+        }
+
+        // --- Core Logic: Registering a breath ---
+        function registerBreath() {
+            const now = Date.now();
+            
+            // Debounce check
+            if (now - lastBreathTime < BREATH_COOLDOWN) return;
+            
+            lastBreathTime = now;
+            breathTimestamps.push(now);
+
+            // Keep only the last 6 breaths for a responsive rolling average
+            if (breathTimestamps.length > 6) {
+                breathTimestamps.shift();
+            }
+
+            calculateBPM();
+            triggerVisualizer();
+        }
+
+        function calculateBPM() {
+            if (breathTimestamps.length < 2) {
+                uiBpm.innerText = "...";
+                return;
+            }
+
+            // Calculate average time between the recorded breaths
+            let totalDuration = 0;
+            for (let i = 1; i < breathTimestamps.length; i++) {
+                totalDuration += (breathTimestamps[i] - breathTimestamps[i-1]);
+            }
+            
+            const averageIntervalMs = totalDuration / (breathTimestamps.length - 1);
+            const bpm = Math.round(60000 / averageIntervalMs);
+            
+            // Sanity bounds (human limits)
+            if (bpm > 60 || bpm < 4) {
+                // likely noise, ignore display update
+                return;
+            }
+            
+            uiBpm.innerText = bpm;
+        }
+
+        function triggerVisualizer() {
+            uiVisualizer.classList.add('lung-active');
+            setTimeout(() => {
+                uiVisualizer.classList.remove('lung-active');
+            }, 300);
+        }
+
+        function updateTimer() {
+            const elapsed = Math.floor((Date.now() - startTime) / 1000);
+            const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
+            const secs = String(elapsed % 60).padStart(2, '0');
+            uiTimer.innerText = `${mins}:${secs}`;
+        }
+
+        // --- Audio Mode Implementation ---
+        function setupAudioNodes(stream) {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            microphone = audioContext.createMediaStreamSource(stream);
+            
+            // Bandpass filter to isolate human breath sounds (roughly 300Hz - 2000Hz)
+            // Removes low rumble (moving phone) and high pitched noise
+            const filter = audioContext.createBiquadFilter();
+            filter.type = 'bandpass';
+            filter.frequency.value = 1000;
+            filter.Q.value = 1.0;
+
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 256;
+            
+            microphone.connect(filter);
+            filter.connect(analyser);
+            
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            analyzeAudio();
+        }
+
+        function analyzeAudio() {
+            if (!isRunning || mode !== 'audio') return;
+
+            analyser.getByteFrequencyData(dataArray);
+            
+            // Calculate average volume (energy) in the filtered spectrum
+            let sum = 0;
+            for(let i = 0; i < dataArray.length; i++) {
+                sum += dataArray[i];
+            }
+            let averageVolume = sum / dataArray.length;
+
+            // Threshold calculation based on sensitivity slider
+            // Slider 0-1 mapped to threshold 10 to 80 (inverted: higher sensitivity = lower threshold)
+            const threshold = 80 - (sensitivity * 70); 
+
+            if (averageVolume > threshold) {
+                registerBreath();
+            }
+
+            audioAnimationId = requestAnimationFrame(analyzeAudio);
+        }
+
+        // --- Chest Mode Implementation (Accelerometer) ---
+        function handleMotion(event) {
+            if (!isRunning || mode !== 'chest') return;
+
+            // We look at Z axis (up and down relative to the phone screen)
+            // fallback to Y if Z is null (some weird devices)
+            const rawZ = event.accelerationIncludingGravity.z || event.accelerationIncludingGravity.y || 0;
+            
+            // 1. Calibrate baseline gravity (roughly 9.8 or -9.8 depending on orientation)
+            if (calibrationFrames < 50) {
+                baselineZ += rawZ;
+                calibrationFrames++;
+                if (calibrationFrames === 50) {
+                    baselineZ = baselineZ / 50;
+                    emaZ = baselineZ; // Initialize EMA
+                }
+                return;
+            }
+
+            // 2. Apply Low Pass Filter (Exponential Moving Average) to remove jitter
+            emaZ = alpha * rawZ + (1 - alpha) * emaZ;
+
+            // 3. Peak Detection
+            // Remove baseline to center around 0
+            const centeredZ = emaZ - baselineZ;
+            
+            // Determine if chest is rising or falling
+            // The threshold 0.1 m/s^2 prevents micro-movements from counting
+            const movementThreshold = 0.15; 
+            
+            if (centeredZ > movementThreshold && !isInhaling) {
+                // Crossing upper threshold - Inhale started
+                isInhaling = true;
+                registerBreath(); // Count the start of the cycle
+            } else if (centeredZ < -movementThreshold && isInhaling) {
+                // Crossing lower threshold - Exhale started
+                isInhaling = false;
+            }
+        }
+    </script>
+</body>
+</html>
