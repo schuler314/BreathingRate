@@ -151,11 +151,19 @@
             resetData();
             
             if (mode === 'audio') {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    alert("Audio API not available. This usually means the app is not running on a secure HTTPS connection (like GitHub Pages).");
+                    return;
+                }
                 try {
                     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
                     setupAudioNodes(stream);
                 } catch (err) {
-                    alert("Microphone access denied or not available. Please check permissions.");
+                    if (err.name === 'NotAllowedError') {
+                        alert("Permission denied. Please check Samsung Internet Site Permissions and ensure the global microphone toggle is on.");
+                    } else {
+                        alert("Microphone error: " + err.message);
+                    }
                     return;
                 }
             } else if (mode === 'chest') {
